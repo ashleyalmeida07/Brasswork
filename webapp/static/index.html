@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Brasswork review</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Brasswork application review</h1>
+    <span>
+      <label>Your name <input id="staff" placeholder="staff name"></label>
+      <a class="button" href="/api/export/decisions.csv">Export decisions.csv</a>
+    </span>
+  </header>
+  <main>
+    <section id="listPane">
+      <div class="filters">
+        <input id="q" placeholder="Search name, id, text">
+        <select id="decision">
+          <option value="all">Any decision</option>
+          <option value="undecided">Undecided</option>
+          <option value="book_induction">Book induction</option>
+          <option value="more_info">More info</option>
+          <option value="decline">Declined</option>
+        </select>
+        <select id="needs_review">
+          <option value="all">Any review flag</option>
+          <option value="yes">Needs a person</option>
+          <option value="no">No flag</option>
+        </select>
+        <select id="area">
+          <option value="">Any area</option>
+          <option>WOOD</option><option>ELEC</option><option>PRINT3D</option>
+          <option>LASER</option><option>TEXT</option><option>METAL</option>
+        </select>
+      </div>
+      <div id="count"></div>
+      <ul id="list"></ul>
+    </section>
+    <section id="detailPane"><p class="muted">Select an application.</p></section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
