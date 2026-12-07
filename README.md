@@ -91,4 +91,4 @@ pytest
 
 ## Screen recording
 
-_(link or file path)_
+[Watch screen recording](https://drive.google.com/file/d/1jYR9dHgQzxbg3514yTR2-g7SzSh2zfvN/view?usp=sharing)
