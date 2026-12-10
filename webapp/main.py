@@ -1,8 +1,14 @@
-"""Review web app. Staff read the AI draft and record their own decision.
+"""Review web app where staff read AI drafts and record their own decisions.
 
-Start:  uvicorn webapp.main:app --port 8000      then open http://localhost:8000
-Reads the pipeline's files from OUTPUT_DIR (default ./output). Decisions go to a SQLite file (DB_PATH).
+Start:
+    uvicorn webapp.main:app --port 8000
+Then open:
+    http://localhost:8000
+
+Reads the pipeline's files from OUTPUT_DIR (default ./output).
+Saves decisions to a SQLite database file (DB_PATH, default ./review.db).
 """
+
 import csv
 import io
 import json
@@ -23,88 +29,182 @@ DECISIONS = ("book_induction", "more_info", "decline")
 
 
 def output_dir():
+    """Return the folder containing pipeline output files."""
     return Path(os.getenv("OUTPUT_DIR", "output"))
 
 
 def db():
-    conn = sqlite3.connect(os.getenv("DB_PATH", "review.db"))
+    """Open the SQLite database and create tables if they do not exist yet."""
+    db_path = os.getenv("DB_PATH", "review.db")
+    conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS decisions (        -- the current decision per application
-            application_id TEXT PRIMARY KEY, decision TEXT NOT NULL, reason TEXT, staff TEXT, decided_at TEXT);
-        CREATE TABLE IF NOT EXISTS decision_history ( -- every change, never edited
-            id INTEGER PRIMARY KEY AUTOINCREMENT, application_id TEXT NOT NULL,
-            decision TEXT NOT NULL, reason TEXT, staff TEXT, decided_at TEXT NOT NULL);
-    """)
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS decisions (
+            application_id TEXT PRIMARY KEY,
+            decision TEXT NOT NULL,
+            reason TEXT,
+            staff TEXT,
+            decided_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS decision_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            application_id TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            reason TEXT,
+            staff TEXT,
+            decided_at TEXT NOT NULL
+        );
+        """
+    )
     return conn
 
 
 # ---------------------------------------------------------------- reading pipeline files
+
 def read_jsonl(path):
+    """Read a JSON Lines file into a list of dictionaries."""
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    items = []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for line in lines:
+        if line.strip():
+            items.append(json.loads(line))
+    return items
 
 
 def load_all():
+    """Load applications, drafts, and rule checks from the output folder."""
     out = output_dir()
-    apps = {a["application_id"]: a for a in read_jsonl(out / "applications_clean.jsonl")}
-    drafts = {d["application_id"]: d for d in read_jsonl(out / "drafts.jsonl")}
+
+    apps = {}
+    for app_item in read_jsonl(out / "applications_clean.jsonl"):
+        apps[app_item["application_id"]] = app_item
+
+    drafts = {}
+    for draft_item in read_jsonl(out / "drafts.jsonl"):
+        drafts[draft_item["application_id"]] = draft_item
+
     checks = {}
-    path = out / "rule_checks.csv"
-    if path.exists():
-        with open(path, newline="", encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                checks.setdefault(row["application_id"], []).append(row)
+    checks_path = out / "rule_checks.csv"
+    if checks_path.exists():
+        with open(checks_path, newline="", encoding="utf-8") as file:
+            for row in csv.DictReader(file):
+                app_id = row["application_id"]
+                if app_id not in checks:
+                    checks[app_id] = []
+                checks[app_id].append(row)
+
     return apps, drafts, checks
 
 
-# ---------------------------------------------------------------- API
+def _submitted_sort_key(row):
+    """Sort key for ordering applications by submission time."""
+    return row["submitted_at"]
+
+
+# ---------------------------------------------------------------- API routes
+
 @app.get("/api/applications")
 def list_applications(q: str = "", decision: str = "all", needs_review: str = "all", area: str = ""):
+    """Return filtered summary rows for the left-hand application list."""
     apps, drafts, checks = load_all()
+
+    decided = {}
     with db() as conn:
-        decided = {r["application_id"]: r["decision"] for r in conn.execute("SELECT * FROM decisions")}
+        for row in conn.execute("SELECT * FROM decisions"):
+            decided[row["application_id"]] = row["decision"]
+
     rows = []
-    for app_id, a in apps.items():
-        d = drafts.get(app_id, {})
+    search_text = q.lower()
+
+    for app_id, app_data in apps.items():
+        draft = drafts.get(app_id, {})
         status = decided.get(app_id, "undecided")
-        text = f"{app_id} {a['applicant'].get('name', '')} {a['experience']} {a['project_idea']}".lower()
-        if q and q.lower() not in text:
+        applicant_name = app_data["applicant"].get("name", "")
+
+        searchable = f"{app_id} {applicant_name} {app_data['experience']} {app_data['project_idea']}".lower()
+        if search_text and search_text not in searchable:
             continue
+
         if decision != "all" and status != decision:
             continue
-        if needs_review != "all" and bool(d.get("needs_review")) != (needs_review == "yes"):
+
+        flag_value = bool(draft.get("needs_review"))
+        if needs_review == "yes" and not flag_value:
             continue
-        if area and area not in a["requested_areas"]:
+        if needs_review == "no" and flag_value:
             continue
-        results = [c["result"] for c in checks.get(app_id, [])]
-        rows.append({"application_id": app_id, "name": a["applicant"].get("name", ""),
-                     "submitted_at": a.get("submitted_at", ""), "requested_areas": a["requested_areas"],
-                     "tags": d.get("tags", []), "needs_review": d.get("needs_review", False),
-                     "rule_fails": results.count("fail"), "rule_unclear": results.count("unclear"),
-                     "decision": status})
-    rows.sort(key=lambda r: r["submitted_at"])
+
+        if area and area not in app_data["requested_areas"]:
+            continue
+
+        app_checks = checks.get(app_id, [])
+        fail_count = 0
+        unclear_count = 0
+        for check in app_checks:
+            if check["result"] == "fail":
+                fail_count += 1
+            elif check["result"] == "unclear":
+                unclear_count += 1
+
+        rows.append({
+            "application_id": app_id,
+            "name": applicant_name,
+            "submitted_at": app_data.get("submitted_at", ""),
+            "requested_areas": app_data["requested_areas"],
+            "tags": draft.get("tags", []),
+            "needs_review": draft.get("needs_review", False),
+            "rule_fails": fail_count,
+            "rule_unclear": unclear_count,
+            "decision": status,
+        })
+
+    rows.sort(key=_submitted_sort_key)
     return rows
 
 
 def history_for(conn, app_id):
-    return [dict(r) for r in conn.execute(
-        "SELECT decision, reason, staff, decided_at FROM decision_history WHERE application_id=? ORDER BY id DESC",
-        (app_id,))]
+    """Fetch decision history for one application, newest change first."""
+    rows = conn.execute(
+        "SELECT decision, reason, staff, decided_at "
+        "FROM decision_history WHERE application_id=? ORDER BY id DESC",
+        (app_id,),
+    )
+    history = []
+    for row in rows:
+        history.append(dict(row))
+    return history
 
 
 @app.get("/api/applications/{app_id}")
 def get_application(app_id: str):
+    """Return full details, rule checks, draft, current decision, and history."""
     apps, drafts, checks = load_all()
     if app_id not in apps:
         raise HTTPException(404, "application not found")
+
     with db() as conn:
-        current = conn.execute("SELECT decision, reason, staff, decided_at FROM decisions WHERE application_id=?",
-                               (app_id,)).fetchone()
+        current = conn.execute(
+            "SELECT decision, reason, staff, decided_at FROM decisions WHERE application_id=?",
+            (app_id,),
+        ).fetchone()
         history = history_for(conn, app_id)
-    return {"application": apps[app_id], "rule_checks": checks.get(app_id, []), "draft": drafts.get(app_id),
-            "decision": dict(current) if current else None, "history": history}
+
+    if current is not None:
+        current_decision = dict(current)
+    else:
+        current_decision = None
+
+    return {
+        "application": apps[app_id],
+        "rule_checks": checks.get(app_id, []),
+        "draft": drafts.get(app_id),
+        "decision": current_decision,
+        "history": history,
+    }
 
 
 class DecisionIn(BaseModel):
@@ -115,38 +215,76 @@ class DecisionIn(BaseModel):
 
 @app.post("/api/applications/{app_id}/decision")
 def record_decision(app_id: str, body: DecisionIn):
+    """Save a staff decision and append it to decision_history."""
     apps, _, _ = load_all()
     if app_id not in apps:
         raise HTTPException(404, "application not found")
+
     reason = body.reason.strip()
     if body.decision == "decline" and not reason:
         raise HTTPException(422, "A reason is required when declining")
+
+    staff_name = body.staff or ""
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
     with db() as conn:
-        conn.execute("INSERT INTO decision_history (application_id, decision, reason, staff, decided_at) "
-                     "VALUES (?,?,?,?,?)", (app_id, body.decision, reason, body.staff or "", now))
-        conn.execute("INSERT INTO decisions (application_id, decision, reason, staff, decided_at) VALUES (?,?,?,?,?) "
-                     "ON CONFLICT(application_id) DO UPDATE SET decision=excluded.decision, reason=excluded.reason, "
-                     "staff=excluded.staff, decided_at=excluded.decided_at",
-                     (app_id, body.decision, reason, body.staff or "", now))
+        conn.execute(
+            "INSERT INTO decision_history (application_id, decision, reason, staff, decided_at) "
+            "VALUES (?,?,?,?,?)",
+            (app_id, body.decision, reason, staff_name, now),
+        )
+        conn.execute(
+            "INSERT INTO decisions (application_id, decision, reason, staff, decided_at) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(application_id) DO UPDATE SET decision=excluded.decision, reason=excluded.reason, "
+            "staff=excluded.staff, decided_at=excluded.decided_at",
+            (app_id, body.decision, reason, staff_name, now),
+        )
         history = history_for(conn, app_id)
-    return {"decision": body.decision, "reason": reason, "decided_at": now, "history": history}
+
+    return {
+        "decision": body.decision,
+        "reason": reason,
+        "decided_at": now,
+        "history": history,
+    }
 
 
 @app.get("/api/export/decisions.csv")
 def export_decisions():
+    """Download all current decisions as a CSV file."""
     apps, _, _ = load_all()
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(["application_id", "applicant_name", "decision", "reason", "staff", "decided_at", "changes"])
+
     with db() as conn:
-        for r in conn.execute("SELECT * FROM decisions ORDER BY decided_at"):
-            changes = conn.execute("SELECT COUNT(*) FROM decision_history WHERE application_id=?",
-                                   (r["application_id"],)).fetchone()[0]
-            name = apps.get(r["application_id"], {}).get("applicant", {}).get("name", "")
-            writer.writerow([r["application_id"], name, r["decision"], r["reason"], r["staff"], r["decided_at"], changes])
-    return Response(buf.getvalue(), media_type="text/csv",
-                    headers={"Content-Disposition": "attachment; filename=decisions.csv"})
+        for row in conn.execute("SELECT * FROM decisions ORDER BY decided_at"):
+            app_id = row["application_id"]
+            changes = conn.execute(
+                "SELECT COUNT(*) FROM decision_history WHERE application_id=?",
+                (app_id,),
+            ).fetchone()[0]
+
+            if app_id in apps:
+                name = apps[app_id].get("applicant", {}).get("name", "")
+            else:
+                name = ""
+
+            writer.writerow([
+                app_id,
+                name,
+                row["decision"],
+                row["reason"],
+                row["staff"],
+                row["decided_at"],
+                changes,
+            ])
+
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=decisions.csv"},
+    )
 
 
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
